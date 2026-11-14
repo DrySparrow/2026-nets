@@ -75,10 +75,11 @@ async def explore_location(client: httpx.AsyncClient, coords: tuple[float, float
     weather_task = asyncio.create_task(get_weather(client, coords))
     places = await get_interesting_places(client, coords)
 
-    descriptions = await asyncio.gather(*(
-        get_place_description(client, p["pageid"]) for p in places
-    ))
-    weather = await weather_task
+    *descriptions, weather = await asyncio.gather(*(
+        get_place_description(client, p["pageid"]) for p in places),
+        weather_task
+    )
+
 
     return {
         "weather": weather,
