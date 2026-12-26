@@ -333,7 +333,7 @@ class ProtocolCodec:
 
     @staticmethod
     def _decode_config(buf: bytes) -> dict:
-        cfg: Dict[str, Any] = {"width": 40, "height": 30, "food_static": 1, "state_delay_ms": 1000}
+        cfg: Dict[str, Any] = {}
         for fnum, wtype, val in _WireIO.iter_fields(buf):
             if wtype != _WireIO.WIRE_VARINT:
                 continue
@@ -474,8 +474,10 @@ class ProtocolCodec:
                         if pf == 1 and pw == _WireIO.WIRE_BYTES:
                             g["players"].append(cls._decode_player(pv))
                 elif gf == 2 and gw == _WireIO.WIRE_BYTES:
-                    g["config"] = cls._decode_config(gv)
-                    has_config = True
+                    decoded_cfg = cls._decode_config(gv)
+                    if {"width", "height", "food_static", "state_delay_ms"}.issubset(decoded_cfg.keys()):
+                        g["config"] = decoded_cfg
+                        has_config = True
                 elif gf == 3 and gw == _WireIO.WIRE_VARINT:
                     g["can_join"] = bool(gv)
                 elif gf == 4 and gw == _WireIO.WIRE_BYTES:

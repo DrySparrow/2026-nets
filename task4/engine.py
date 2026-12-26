@@ -452,11 +452,10 @@ class SnakeNode:
                 deputy = self._find_deputy_locked()
                 if deputy:
                     next_order = self.state_order + 1
-                    st_msg = self._build_state_msg_locked(next_order)
+                    st_msg = self._build_state_msg_locked(next_order, receiver_id=gdeputy.player_id)
                     st_seq = self._alloc_seq()
                     if st_seq is not None:
                         st_msg["msg_seq"] = st_seq
-                        st_msg["receiver_id"] = deputy.player_id
                         self._send_unicast_now_locked(deputy.endpoint(), st_msg)
 
                     rc_seq = self._alloc_seq()
@@ -882,6 +881,16 @@ class SnakeNode:
             return "127.0.0.1"
         return ip
 
+    @staticmethod
+    def _is_valid_config_dict(raw_cfg: Any) -> bool:
+        if not isinstance(raw_cfg, dict):
+            return False
+        required = ("width", "height", "food_static", "state_delay_ms")
+        if not all(k in raw_cfg and isinstance(raw_cfg[k], int) for k in required):
+            return False
+        cfg = GameConfig.from_dict(raw_cfg)
+        return bool(cfg and cfg.is_valid())
+
     def _process_announcement_locked(self, msg: dict, addr: Tuple[str, int], source: str, now: float):
         games = msg.get("games")
         if not isinstance(games, list):
@@ -895,7 +904,8 @@ class SnakeNode:
             gname = g.get("game_name")
             if not isinstance(gname, str) or not gname or ProtocolCodec.utf8_len(gname) > MAX_GAME_NAME_BYTES:
                 continue
-            cfg = GameConfig.from_dict(g.get("config", {}))
+            raw_cfg = g.get("config", {})
+            cfg = GameConfig.from_dict(raw_cfg) if self._is_valid_config_dict(raw_cfg) else None
             players_raw = g.get("players", [])
             master_ep = addr
             if source != "Сервер курса" and isinstance(players_raw, list):
@@ -904,10 +914,10 @@ class SnakeNode:
                         ip = p.get("ip")
                         port = p.get("port")
                         if (
-                            isinstance(ip, str)
-                            and ProtocolCodec.is_valid_ipv4(ip)
-                            and isinstance(port, int)
-                            and 1 <= port <= 65535
+                                isinstance(ip, str)
+                                and ProtocolCodec.is_valid_ipv4(ip)
+                                and isinstance(port, int)
+                                and 1 <= port <= 65535
                         ):
                             master_ep = (ip, port)
                         break
@@ -925,33 +935,54 @@ class SnakeNode:
                 k
                 for k in self.catalog
                 if k[0] == gname
-                and k[2] == norm_ep[1]
-                and self._normalize_catalog_ip(k[1], local_ips) == norm_ip
-                and k != (gname, norm_ep[0], norm_ep[1])
+                   and k[2] == norm_ep[1]
+                   and self._normalize_catalog_ip(k[1], local_ips) == norm_ip
+                   and k != (gname, norm_ep[0], norm_ep[1])
             ]:
                 del self.catalog[old_key]
 
             key = (gname, norm_ep[0], norm_ep[1])
+            prev_entry = self.catalog.get(key)
+            effective_cfg = cfg or (prev_entry.config if prev_entry else None)
             self.catalog[key] = GameCatalogEntry(
                 game_name=gname,
                 master_endpoint=master_ep,
                 source=source,
-                config=cfg,
+                config=effective_cfg,
                 players_count=players_count,
                 snakes_count=snakes_count,
                 can_join=can_join,
                 updated_at=now,
             )
 
-            if self.in_session and gname == self.game_name and self.config is None and cfg:
-                self.config = cfg
-                self.awaiting_config_since = None
-                self._flush_buffered_states_locked(now)
+            if self.in_session and gname == self.game_name and effective_cfg:
+                if self.config is None:
+                    self.config = GameConfig(
+                        effective_cfg.width,
+                        effective_cfg.height,
+                        effective_cfg.food_static,
+                        effective_cfg.state_delay_ms,
+                        effective_cfg.max_snake_len,
+                    )
+                    self.awaiting_config_since = None
+                    self._flush_buffered_states_locked(now)
+                elif self.my_role != "MASTER":
+                    # Синхронизируем размеры поля и тайминги, сохраняя локальный max_snake_len если он не пришёл в анонсе
+                    self.config.width = effective_cfg.width
+                    self.config.height = effective_cfg.height
+                    self.config.food_static = effective_cfg.food_static
+                    self.config.state_delay_ms = effective_cfg.state_delay_ms
 
             if self.in_session and self.failover_search_since is not None and gname == self.game_name:
                 self.failover_search_since = None
-                if cfg:
-                    self.config = cfg
+                if effective_cfg:
+                    self.config = GameConfig(
+                        effective_cfg.width,
+                        effective_cfg.height,
+                        effective_cfg.food_static,
+                        effective_cfg.state_delay_ms,
+                        effective_cfg.max_snake_len,
+                    )
                 seq = self._alloc_seq()
                 if seq is not None:
                     jmsg = {
@@ -962,6 +993,126 @@ class SnakeNode:
                         "requested_status": self.my_status,
                     }
                     self._queue_unicast_locked(master_ep, jmsg, "join", now)
+
+    def _handle_state_locked(self, msg: dict, addr: Tuple[str, int], msg_seq: int, now: float):
+        s_order = msg.get("state_order")
+        if not isinstance(s_order, int) or s_order < 0:
+            return
+        self._send_ack_locked(addr, self.game_name, msg_seq, sender_id=self.my_id, receiver_id=msg.get("sender_id"))
+        self._save_dedup_response_locked(addr, msg_seq, {"kind": "ack"})
+
+        if self.config is None:
+            raw_cfg = msg.get("config")
+            if self._is_valid_config_dict(raw_cfg):
+                cfg = GameConfig.from_dict(raw_cfg)
+                if cfg:
+                    self.config = cfg
+                    self.awaiting_config_since = None
+                    self._apply_state_snapshot_locked(msg, addr, now)
+                    self._flush_buffered_states_locked(now)
+                    return
+
+            best = max(self.buffered_states.keys()) if self.buffered_states else -1
+            if s_order > best:
+                self.buffered_states = {s_order: msg}
+            return
+
+        self._apply_state_snapshot_locked(msg, addr, now)
+
+    def _apply_state_snapshot_locked(self, msg: dict, sender_addr: Tuple[str, int], now: float):
+        s_order = msg.get("state_order", 0)
+        if not isinstance(s_order, int) or s_order < 0:
+            return
+        sender_is_new_master = any(
+            p.role == "MASTER" and p.player_id != self.my_id and self._same_local_endpoint(p, sender_addr)
+            for p in self.players.values()
+        )
+        if self.state_order > 0 and (
+                s_order < self.state_order or (s_order == self.state_order and not sender_is_new_master)
+        ):
+            return
+
+        raw_cfg = msg.get("config")
+        if self.config is None:
+            if self._is_valid_config_dict(raw_cfg):
+                cfg = GameConfig.from_dict(raw_cfg)
+                if cfg:
+                    self.config = cfg
+        elif self.my_role != "MASTER" and self._is_valid_config_dict(raw_cfg):
+            cfg = GameConfig.from_dict(raw_cfg)
+            if cfg:
+                self.config.width = cfg.width
+                self.config.height = cfg.height
+                self.config.food_static = cfg.food_static
+                self.config.state_delay_ms = cfg.state_delay_ms
+
+        if not self.config:
+            return
+        cfg = self.config
+
+        self.state_order = s_order
+        self.turn_steer_locked = False
+        self.desired_dir = None
+
+        nxt_id = msg.get("next_player_id")
+        if isinstance(nxt_id, int) and nxt_id > self.next_player_id:
+            self.next_player_id = nxt_id
+
+        new_players: Dict[int, PlayerInfo] = {}
+        for p in msg.get("players", []):
+            if not isinstance(p, dict):
+                continue
+            pid = p.get("id")
+            pname = p.get("name")
+            role = p.get("role", "NORMAL")
+            status = p.get("status", "VIEWING")
+            score = p.get("score", 0)
+            ip = p.get("ip")
+            port = p.get("port")
+            if not isinstance(ip, str) or not ProtocolCodec.is_valid_ipv4(ip):
+                ip = sender_addr[0]
+            if not isinstance(port, int) or not (1 <= port <= 65535):
+                port = sender_addr[1]
+            if role == "MASTER" and pid != self.my_id:
+                ip = sender_addr[0]
+                if sender_addr[1] > 0:
+                    port = sender_addr[1]
+            if isinstance(pid, int) and isinstance(pname, str):
+                prev = self.players.get(pid)
+                last_seen = prev.last_seen if prev else now
+                kills = prev.kills if prev else self.player_kills.get(pid, 0)
+                new_players[pid] = PlayerInfo(
+                    pid, pname, ip, port, role, status, int(score), kills, last_seen
+                )
+
+        self.players = new_players
+        self.player_kills = {pid: p.kills for pid, p in self.players.items()}
+        self.player_ping_ms = {pid: rtt for pid, rtt in self.player_ping_ms.items() if pid in self.players}
+        if self.my_id is not None and self.my_id in self.players:
+            me = self.players[self.my_id]
+            self.my_role = me.role
+            self.my_status = me.status
+
+        new_snakes: Dict[int, SnakeInfo] = {}
+        for s in msg.get("snakes", []):
+            if not isinstance(s, dict):
+                continue
+            pid = s.get("player_id")
+            hdir = s.get("head_direction", RIGHT)
+            pts_raw = s.get("points", [])
+            if isinstance(pid, int) and pid in self.players and isinstance(pts_raw, list):
+                pts = [(int(x[0]), int(x[1])) for x in pts_raw if isinstance(x, (list, tuple)) and len(x) == 2]
+                cells = ProtocolCodec.decode_snake_cells(pts, cfg.width, cfg.height)
+                if cells:
+                    new_snakes[pid] = SnakeInfo(pid, cells, int(hdir))
+        self.snakes = new_snakes
+
+        new_food: Set[Tuple[int, int]] = set()
+        for f in msg.get("food", []):
+            if isinstance(f, (list, tuple)) and len(f) == 2:
+                fx, fy = ProtocolCodec.norm_coord(int(f[0]), int(f[1]), cfg.width, cfg.height)
+                new_food.add((fx, fy))
+        self.food = new_food
 
     def _handle_join_locked(self, msg: dict, addr: Tuple[str, int], msg_seq: int, now: float):
         pname = msg.get("player_name")
@@ -1071,6 +1222,16 @@ class SnakeNode:
         self._save_dedup_response_locked(addr, msg_seq, {"kind": "ack"})
 
         if self.config is None:
+            raw_cfg = msg.get("config")
+            if self._is_valid_config_dict(raw_cfg):
+                cfg = GameConfig.from_dict(raw_cfg)
+                if cfg:
+                    self.config = cfg
+                    self.awaiting_config_since = None
+                    self._apply_state_snapshot_locked(msg, addr, now)
+                    self._flush_buffered_states_locked(now)
+                    return
+
             best = max(self.buffered_states.keys()) if self.buffered_states else -1
             if s_order > best:
                 self.buffered_states = {s_order: msg}
@@ -1100,12 +1261,20 @@ class SnakeNode:
         ):
             return
 
+        raw_cfg = msg.get("config")
         if self.config is None:
-            raw_cfg = msg.get("config")
-            if isinstance(raw_cfg, dict) and raw_cfg:
+            if self._is_valid_config_dict(raw_cfg):
                 cfg = GameConfig.from_dict(raw_cfg)
                 if cfg:
                     self.config = cfg
+        elif self.my_role != "MASTER" and self._is_valid_config_dict(raw_cfg):
+            cfg = GameConfig.from_dict(raw_cfg)
+            if cfg:
+                self.config.width = cfg.width
+                self.config.height = cfg.height
+                self.config.food_static = cfg.food_static
+                self.config.state_delay_ms = cfg.state_delay_ms
+
         if not self.config:
             return
         cfg = self.config
@@ -1407,7 +1576,7 @@ class SnakeNode:
             self.state_order += 1
         self._state_dirty = True
 
-    def _build_state_msg_locked(self, order: int) -> dict:
+    def _build_state_msg_locked(self, order: int, receiver_id: Optional[int] = None) -> dict:
         players_list = [p.to_dict(omit_endpoint=(p.player_id == self.my_id)) for p in self.players.values()]
         w = self.config.width if self.config else 20
         h = self.config.height if self.config else 15
@@ -1419,7 +1588,7 @@ class SnakeNode:
             }
             for sn in self.snakes.values()
         ]
-        return {
+        msg = {
             "type": "state",
             "game_name": self.game_name,
             "state_order": order,
@@ -1429,15 +1598,40 @@ class SnakeNode:
             "snakes": snakes_list,
             "food": [[x, y] for x, y in sorted(self.food)],
         }
+        if self.my_id is not None:
+            msg["sender_id"] = self.my_id
+        if receiver_id is not None:
+            msg["receiver_id"] = receiver_id
+        return msg
 
-    def _build_announcement_locked(self, now: float, omit_self_endpoint: bool = True) -> dict:
+    def _publish_state_locked(self, now: float):
+        for pid, p in list(self.players.items()):
+            if pid == self.my_id:
+                continue
+            ep = p.endpoint()
+            seq = self._alloc_seq()
+            if seq is None:
+                continue
+            msg = self._build_state_msg_locked(self.state_order, receiver_id=pid)
+            msg["msg_seq"] = seq
+            self._queue_unicast_locked(ep, msg, "state", now)
+        self.last_state_publish_time = now
+        self._state_dirty = False
+
+    def _build_announcement_locked(
+            self,
+            now: float,
+            omit_self_endpoint: bool = True,
+            receiver_id: Optional[int] = None,
+    ) -> dict:
         players_list = [
             p.to_dict(omit_endpoint=(omit_self_endpoint and p.player_id == self.my_id))
             for p in self.players.values()
         ]
         can_join = (len(self.players) < MAX_PLAYERS) and (len(self.snakes) < MAX_SNAKES)
-        return {
+        ann = {
             "type": "announcement",
+            "game_name": self.game_name,
             "games": [
                 {
                     "game_name": self.game_name,
@@ -1449,6 +1643,11 @@ class SnakeNode:
                 }
             ],
         }
+        if self.my_id is not None:
+            ann["sender_id"] = self.my_id
+        if receiver_id is not None:
+            ann["receiver_id"] = receiver_id
+        return ann
 
     def _publish_state_locked(self, now: float):
         base_msg = self._build_state_msg_locked(self.state_order)
@@ -1525,8 +1724,8 @@ class SnakeNode:
                                 need_dns = True
 
                     if (
-                        self.failover_search_since is not None
-                        and (now - self.failover_search_since) >= FAILOVER_JOIN_S
+                            self.failover_search_since is not None
+                            and (now - self.failover_search_since) >= FAILOVER_JOIN_S
                     ):
                         self._reset_session_locked()
                         self._report_error("Не найден новый анонс после смены MASTER (3000 мс)")
@@ -1586,7 +1785,7 @@ class SnakeNode:
                             pid
                             for pid, p in self.players.items()
                             if pid != self.my_id
-                            and (now - self.last_rx_from_peer.get(p.endpoint(), p.last_seen)) > DEAD_PEER_TIMEOUT_S
+                               and (now - self.last_rx_from_peer.get(p.endpoint(), p.last_seen)) > DEAD_PEER_TIMEOUT_S
                         ]
                         if dead_players:
                             for pid in dead_players:
@@ -1610,7 +1809,24 @@ class SnakeNode:
                                     ),
                                     None,
                                 )
-                        if m_ep and last_m_rx is not None and (now - last_m_rx) > DEAD_PEER_TIMEOUT_S:
+                        is_course_master = bool(
+                            m_ep and self.server_ip and m_ep[0] == self.server_ip and m_ep[1] == COURSE_SERVER_PORT
+                        )
+                        if is_course_master and self.last_server_rx > 0:
+                            last_m_rx = max(last_m_rx or 0.0, self.last_server_rx)
+
+                        delay_s = (self.config.state_delay_ms / 1000.0) if self.config else 0.0
+                        failover_timeout_s = max(
+                            DEAD_PEER_TIMEOUT_S,
+                            delay_s * 3.5 if (is_course_master and self.my_role == "DEPUTY") else DEAD_PEER_TIMEOUT_S,
+                        )
+
+                        if m_ep and last_m_rx is not None and (now - last_m_rx) > failover_timeout_s:
+                            print(
+                                f"[failover] role={self.my_role} m_ep={m_ep} "
+                                f"silence={now - last_m_rx:.2f}s timeout={failover_timeout_s:.2f}s "
+                                f"pending={len(self.pending_out)}"
+                            )
                             self._handle_master_failure_locked(m_ep, now)
 
             if need_dns and self.running:
