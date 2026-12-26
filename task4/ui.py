@@ -425,9 +425,18 @@ class SnakeApp:
                 fg="#52525B" if (not snap["in_session"] or snap["my_role"] == "MASTER") else "#1D4ED8",
             )
 
+        kills_map = snap.get("player_kills", {})
         players = snap["players"]
         roster_sig = tuple(
-            (p.player_id, p.name, p.score, p.role, p.status, p.player_id == snap["my_id"])
+            (
+                p.player_id,
+                p.name,
+                p.score,
+                kills_map.get(p.player_id, getattr(p, "kills", 0)),
+                p.role,
+                p.status,
+                p.player_id == snap["my_id"],
+            )
             for p in players
         )
         if roster_sig != self._last_roster_sig:
@@ -435,14 +444,16 @@ class SnakeApp:
             self.roster_hdr.config(text=f"Участники · {len(players)}/{MAX_PLAYERS}")
             existing = list(self.tree.get_children())
             for i, p in enumerate(players):
+                kills = kills_map.get(p.player_id, getattr(p, "kills", 0))
                 label_name = f"{p.name} (вы)" if p.player_id == snap["my_id"] else p.name
                 st_text = "Играет" if p.status == "PLAYING" else "Смотрит"
-                vals = (label_name, p.score, p.role, st_text)
+                score_with_kills = f"{p.score} (⚔ {kills})"
+                vals = (label_name, score_with_kills, p.role, st_text)
                 if i < len(existing):
                     self.tree.item(existing[i], values=vals)
                 else:
                     self.tree.insert("", tk.END, values=vals)
-            for item in existing[len(players) :]:
+            for item in existing[len(players):]:
                 self.tree.delete(item)
 
         pname = self.player_name_var.get().strip() or "Игрок"
@@ -497,7 +508,8 @@ class SnakeApp:
                 else:
                     btn_row = tk.Frame(card, bg=card["bg"])
                     btn_row.pack(fill=tk.X, pady=(4, 0))
-                    can_play = entry.can_join and (entry.players_count < MAX_PLAYERS) and (entry.snakes_count < MAX_SNAKES)
+                    can_play = entry.can_join and (entry.players_count < MAX_PLAYERS) and (
+                                entry.snakes_count < MAX_SNAKES)
                     can_view = entry.players_count < MAX_PLAYERS
                     tk.Button(
                         btn_row,
@@ -515,8 +527,10 @@ class SnakeApp:
                     ).pack(side=tk.LEFT)
 
         cfg = snap["config"]
+        kills_sig = tuple(sorted(kills_map.items()))
         meta_sig = (
             snap["in_session"],
+            kills_sig,
             snap["game_name"],
             snap["my_role"],
             snap["my_status"],

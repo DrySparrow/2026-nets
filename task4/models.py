@@ -73,6 +73,7 @@ class PlayerInfo:
         role: str,
         status: str,
         score: int = 0,
+        kills: int = 0,
         last_seen: float = 0.0,
     ):
         self.player_id = player_id
@@ -82,6 +83,7 @@ class PlayerInfo:
         self.role = role
         self.status = status
         self.score = max(0, min(INT32_MAX, score))
+        self.kills = max(0, min(INT32_MAX, kills))
         self.last_seen = last_seen
 
     def endpoint(self) -> Tuple[str, int]:

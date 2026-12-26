@@ -55,6 +55,7 @@ class SnakeNode:
         self.ui_callback = ui_callback
         self.lock = threading.RLock()
         self.running = True
+        self.player_kills: Dict[int, int] = {}
 
         self.game_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -230,6 +231,7 @@ class SnakeNode:
         self.ping_consecutive_timeouts.clear()
         self.ping_unsupported_peers.clear()
         self.player_ping_ms.clear()
+        self.player_kills.clear()
         self.awaiting_config_since = None
         self.buffered_states.clear()
         self.failover_search_since = None
@@ -397,9 +399,7 @@ class SnakeNode:
     def steer(self, direction: int):
         now = time.monotonic()
         with self.lock:
-            if not self.in_session or self.my_status != "PLAYING":
-                return
-            if self.my_id is None:
+            if not self.in_session or self.my_status != "PLAYING" or self.my_id is None:
                 return
             snake = self.snakes.get(self.my_id)
             if not snake or not snake.cells or not self.config:
@@ -442,7 +442,6 @@ class SnakeNode:
                 "direction": direction,
             }
             self._queue_unicast_locked(master_ep, msg, "steer", now)
-            self._send_unicast_now_locked(master_ep, msg)
 
     def leave_game(self):
         now = time.monotonic()
@@ -665,12 +664,32 @@ class SnakeNode:
         if not self.in_session or gname != self.game_name:
             return
 
+        master_id = self._master_id_locked()
+        master_player = self.players.get(master_id) if master_id is not None else None
+
         if mtype in ("state", "ping") and self.my_role != "MASTER":
-            master_ep = self._find_master_endpoint_locked()
-            if master_ep and addr[1] != master_ep[1] and addr[0] != master_ep[0]:
-                return
+            if master_player and master_player.player_id != self.my_id:
+                if not self._same_local_endpoint(master_player, addr):
+                    if (
+                        mtype == "state"
+                        and isinstance(msg.get("state_order"), int)
+                        and msg["state_order"] > self.state_order
+                    ):
+                        master_player.ip = addr[0]
+                        master_player.port = addr[1]
+                    else:
+                        return
+                else:
+                    master_player.port = addr[1]
 
         self.last_rx_from_peer[addr] = now
+        self.ping_unsupported_peers.discard(addr)
+        self.ping_consecutive_timeouts.pop(addr, None)
+        if master_player and self._same_local_endpoint(master_player, addr):
+            self.last_rx_from_peer[master_player.endpoint()] = now
+            self.ping_unsupported_peers.discard(master_player.endpoint())
+            self.ping_consecutive_timeouts.pop(master_player.endpoint(), None)
+
         msg_seq = msg.get("msg_seq")
         if not isinstance(msg_seq, int) or msg_seq < 0:
             return
@@ -1072,7 +1091,13 @@ class SnakeNode:
         s_order = msg.get("state_order", 0)
         if not isinstance(s_order, int) or s_order < 0:
             return
-        if self.state_order > 0 and s_order <= self.state_order:
+        sender_is_new_master = any(
+            p.role == "MASTER" and p.player_id != self.my_id and self._same_local_endpoint(p, sender_addr)
+            for p in self.players.values()
+        )
+        if self.state_order > 0 and (
+            s_order < self.state_order or (s_order == self.state_order and not sender_is_new_master)
+        ):
             return
 
         if self.config is None:
@@ -1108,12 +1133,20 @@ class SnakeNode:
                 ip = sender_addr[0]
             if not isinstance(port, int) or not (1 <= port <= 65535):
                 port = sender_addr[1]
+            if role == "MASTER" and pid != self.my_id:
+                ip = sender_addr[0]
+                if sender_addr[1] > 0:
+                    port = sender_addr[1]
             if isinstance(pid, int) and isinstance(pname, str):
                 prev = self.players.get(pid)
                 last_seen = prev.last_seen if prev else now
-                new_players[pid] = PlayerInfo(pid, pname, ip, port, role, status, int(score), last_seen)
+                kills = prev.kills if prev else self.player_kills.get(pid, 0)
+                new_players[pid] = PlayerInfo(
+                    pid, pname, ip, port, role, status, int(score), kills, last_seen
+                )
 
         self.players = new_players
+        self.player_kills = {pid: p.kills for pid, p in self.players.items()}
         self.player_ping_ms = {pid: rtt for pid, rtt in self.player_ping_ms.items() if pid in self.players}
         if self.my_id is not None and self.my_id in self.players:
             me = self.players[self.my_id]
@@ -1254,6 +1287,7 @@ class SnakeNode:
         p = self.players.pop(player_id, None)
         self.snakes.pop(player_id, None)
         self.player_ping_ms.pop(player_id, None)
+        self.player_kills.pop(player_id, None)
         if p and p.role == "DEPUTY":
             self._ensure_deputy_locked(now)
         self._replenish_food_locked()
@@ -1323,6 +1357,7 @@ class SnakeNode:
                 proposed_cells[pid] = [new_heads[pid]] + sn.cells[:-1]
 
         dead_ids: Set[int] = set()
+        kill_credits: Dict[int, int] = {}
         heads_by_cell: Dict[Tuple[int, int], List[int]] = {}
         for pid, nh in new_heads.items():
             heads_by_cell.setdefault(nh, []).append(pid)
@@ -1342,6 +1377,16 @@ class SnakeNode:
                         other_p = self.players.get(other_pid)
                         if other_p:
                             other_p.score = min(INT32_MAX, other_p.score + 1)
+                        kill_credits[other_pid] = kill_credits.get(other_pid, 0) + 1
+        for killer_id, delta in kill_credits.items():
+            if killer_id in dead_ids:
+                continue
+            killer_p = self.players.get(killer_id)
+            if killer_p:
+                killer_p.kills = min(INT32_MAX, killer_p.kills + delta)
+            self.player_kills[killer_id] = min(
+                INT32_MAX, self.player_kills.get(killer_id, 0) + delta
+            )
 
         for pid in dead_ids:
             self.snakes.pop(pid, None)
@@ -1411,12 +1456,6 @@ class SnakeNode:
             if pid == self.my_id:
                 continue
             ep = p.endpoint()
-            has_inflight_state = any(
-                req.kind == "state" and req.endpoint == ep and (now - req.last_sent_at) < RETRY_INTERVAL_S
-                for req in self.pending_out.values()
-            )
-            if has_inflight_state:
-                continue
             seq = self._alloc_seq()
             if seq is None:
                 continue
@@ -1479,12 +1518,16 @@ class SnakeNode:
                         elif (now - self.last_config_discover) >= DISCOVER_CONFIG_S:
                             self.last_config_discover = now
                             if self.server_ip:
-                                self._send_unicast_now_locked((self.server_ip, COURSE_SERVER_PORT),
-                                                              {"type": "discover"})
+                                self._send_unicast_now_locked(
+                                    (self.server_ip, COURSE_SERVER_PORT), {"type": "discover"}
+                                )
                             else:
                                 need_dns = True
 
-                    if self.failover_search_since is not None and (now - self.failover_search_since) >= FAILOVER_JOIN_S:
+                    if (
+                        self.failover_search_since is not None
+                        and (now - self.failover_search_since) >= FAILOVER_JOIN_S
+                    ):
                         self._reset_session_locked()
                         self._report_error("Не найден новый анонс после смены MASTER (3000 мс)")
 
@@ -1505,7 +1548,7 @@ class SnakeNode:
                             if self.my_role != "MASTER":
                                 streak = self.ping_consecutive_timeouts.get(ep, 0) + 1
                                 self.ping_consecutive_timeouts[ep] = streak
-                                if streak >= 3:
+                                if streak >= 5:
                                     self.ping_unsupported_peers.add(ep)
                                     if target_pid is not None:
                                         self.player_ping_ms.pop(target_pid, None)
@@ -1530,8 +1573,12 @@ class SnakeNode:
                             if pseq is not None:
                                 self._send_unicast_now_locked(
                                     ep,
-                                    {"type": "ping", "msg_seq": pseq, "game_name": self.game_name,
-                                     "sender_id": self.my_id},
+                                    {
+                                        "type": "ping",
+                                        "msg_seq": pseq,
+                                        "game_name": self.game_name,
+                                        "sender_id": self.my_id,
+                                    },
                                 )
 
                     if self.my_role == "MASTER":
@@ -1539,7 +1586,7 @@ class SnakeNode:
                             pid
                             for pid, p in self.players.items()
                             if pid != self.my_id
-                               and (now - self.last_rx_from_peer.get(p.endpoint(), p.last_seen)) > DEAD_PEER_TIMEOUT_S
+                            and (now - self.last_rx_from_peer.get(p.endpoint(), p.last_seen)) > DEAD_PEER_TIMEOUT_S
                         ]
                         if dead_players:
                             for pid in dead_players:
@@ -1547,40 +1594,75 @@ class SnakeNode:
                             self._mark_state_dirty_locked(increment_order=True)
                     else:
                         m_ep = self._find_master_endpoint_locked()
-                        if m_ep and (now - self.last_rx_from_peer.get(m_ep, now)) > DEAD_PEER_TIMEOUT_S:
+                        m_player = next(
+                            (p for p in self.players.values() if p.role == "MASTER" and p.player_id != self.my_id),
+                            None,
+                        )
+                        last_m_rx = None
+                        if m_ep is not None:
+                            last_m_rx = self.last_rx_from_peer.get(m_ep)
+                            if last_m_rx is None and m_player is not None:
+                                last_m_rx = next(
+                                    (
+                                        ts
+                                        for ep, ts in self.last_rx_from_peer.items()
+                                        if self._same_local_endpoint(m_player, ep)
+                                    ),
+                                    None,
+                                )
+                        if m_ep and last_m_rx is not None and (now - last_m_rx) > DEAD_PEER_TIMEOUT_S:
                             self._handle_master_failure_locked(m_ep, now)
 
             if need_dns and self.running:
                 self._trigger_dns_async()
 
     def _handle_master_failure_locked(self, old_master_ep: Tuple[str, int], now: float):
-        old_master_id = next((pid for pid, p in self.players.items() if p.endpoint() == old_master_ep), None)
-        self.ping_unsupported_peers.discard(old_master_ep)
-        self.ping_consecutive_timeouts.pop(old_master_ep, None)
+        old_master_id = next(
+            (pid for pid, p in self.players.items() if self._same_local_endpoint(p, old_master_ep)),
+            None,
+        )
+        for ep_key in [k for k in self.pending_out if (k[0], k[1]) == old_master_ep]:
+            del self.pending_out[ep_key]
+        self.dedup_by_peer.pop(old_master_ep, None)
+        self.ping_unsupported_peers.clear()
+        self.ping_consecutive_timeouts.clear()
+        self.ping_sent_at.clear()
         if old_master_id is not None:
             self.player_ping_ms.pop(old_master_id, None)
 
         if self.my_role == "DEPUTY":
+            _, local_port = self.game_sock.getsockname()
             self.my_role = "MASTER"
             if self.my_id in self.players:
-                self.players[self.my_id].role = "MASTER"
+                me = self.players[self.my_id]
+                me.role = "MASTER"
+                me.ip = "127.0.0.1"
+                me.port = local_port
             if old_master_id is not None:
                 self._remove_player_locked(old_master_id, now)
             self._ensure_deputy_locked(now)
             self._replenish_food_locked()
-            self._mark_state_dirty_locked(increment_order=True)
+            self.state_order += 1
+            self._mark_state_dirty_locked(increment_order=False)
             self._publish_state_locked(now)
-            self._migrate_pending_locked(self._find_master_endpoint_locked() or old_master_ep)
             self.status_banner = "Вы стали новым MASTER (failover)"
         else:
             deputy = self._find_deputy_locked()
-            if not deputy or (now - self.last_rx_from_peer.get(deputy.endpoint(), now)) > DEAD_PEER_TIMEOUT_S:
+            deputy_rx = self.last_rx_from_peer.get(deputy.endpoint()) if deputy else None
+            if deputy_rx is None and deputy:
+                deputy_rx = next(
+                    (ts for ep, ts in self.last_rx_from_peer.items() if self._same_local_endpoint(deputy, ep)),
+                    None,
+                )
+            if not deputy or deputy_rx is None or (now - deputy_rx) > DEAD_PEER_TIMEOUT_S:
                 self._reset_session_locked()
                 self._report_error("MASTER недоступен, резервный DEPUTY отсутствует")
                 return
             if old_master_id is not None:
                 self.players.pop(old_master_id, None)
                 self.snakes.pop(old_master_id, None)
+            deputy.role = "MASTER"
+            self.last_rx_from_peer[deputy.endpoint()] = now
             self._migrate_pending_locked(deputy.endpoint(), receiver_id=deputy.player_id)
             self.status_banner = f"Переключение на DEPUTY #{deputy.player_id}"
 
@@ -1644,6 +1726,11 @@ class SnakeNode:
                 if entry_rank > prev_rank:
                     dedup_catalog[entry.game_name] = entry
 
+            kills_map = {
+                pid: max(self.player_kills.get(pid, 0), p.kills)
+                for pid, p in self.players.items()
+            }
+
             return {
                 "catalog": list(dedup_catalog.values()),
                 "mcast_ok": (time.monotonic() - self.last_mcast_rx) < 4.0,
@@ -1657,6 +1744,7 @@ class SnakeNode:
                 "config": self.config.to_dict() if self.config else None,
                 "players": sorted(self.players.values(), key=lambda p: (-p.score, p.player_id)),
                 "player_ping_ms": dict(self.player_ping_ms),
+                "player_kills": kills_map,
                 "snakes": {pid: (list(s.cells), s.head_direction) for pid, s in self.snakes.items()},
                 "food": set(self.food),
                 "status_banner": self.status_banner,
